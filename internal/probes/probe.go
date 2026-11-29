@@ -59,23 +59,34 @@ type ScheduledProbe struct {
 	Timeout  time.Duration
 }
 
+// StateChangeFunc is invoked after a probe records an initial failure or an OK/failed transition.
+type StateChangeFunc func(prev ProbeResult, existed bool, curr ProbeResult)
+
 // Scheduler executes each probe concurrently on its own ticker with an isolated timeout,
 // ensuring slow or stuck probes never block heartbeats or other probes.
 type Scheduler struct {
 	probes []ScheduledProbe
 	logger *slog.Logger
 
-	mu        sync.RWMutex
-	results   map[string]ProbeResult
-	metrics   map[string]*ProbeMetrics
-	history   map[string][]HistoryPoint
-	incidents []IncidentEvent
-	ready     chan struct{}
-	started   bool
-	stopped   bool
+	mu            sync.RWMutex
+	results       map[string]ProbeResult
+	metrics       map[string]*ProbeMetrics
+	history       map[string][]HistoryPoint
+	incidents     []IncidentEvent
+	onStateChange StateChangeFunc
+	ready         chan struct{}
+	started       bool
+	stopped       bool
 
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
+}
+
+// SetOnStateChange registers a callback invoked when any scheduled probe fails initially or transitions state.
+func (s *Scheduler) SetOnStateChange(fn StateChangeFunc) {
+	s.mu.Lock()
+	s.onStateChange = fn
+	s.mu.Unlock()
 }
 
 // NewScheduler creates a concurrent Scheduler for the given probes.
@@ -350,7 +361,8 @@ func (s *Scheduler) execOnce(ctx context.Context, p Probe, timeout time.Duration
 	}
 	s.history[res.ID] = pts
 
-	if (existed && prev.OK != res.OK) || (!existed && !res.OK) {
+	changed := (existed && prev.OK != res.OK) || (!existed && !res.OK)
+	if changed {
 		s.incidents = append(s.incidents, IncidentEvent{
 			TS:      nowUnix,
 			Source:  "local",
@@ -362,6 +374,7 @@ func (s *Scheduler) execOnce(ctx context.Context, p Probe, timeout time.Duration
 			s.incidents = s.incidents[len(s.incidents)-maxIncidentEvents:]
 		}
 	}
+	cb := s.onStateChange
 	s.mu.Unlock()
 
 	if !existed || prev.OK != res.OK {
@@ -376,5 +389,8 @@ func (s *Scheduler) execOnce(ctx context.Context, p Probe, timeout time.Duration
 			"summary", res.Summary,
 			"latency_ms", res.Latency,
 		)
+	}
+	if changed && cb != nil {
+		cb(prev, existed, res)
 	}
 }

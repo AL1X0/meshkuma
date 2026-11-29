@@ -1142,3 +1142,158 @@ func TestProbeMetricsAndSchedulerHistory(t *testing.T) {
 		t.Fatalf("expected numeric CPU/RAM in HistoryPoint, got %+v", histWin)
 	}
 }
+
+func TestSchedulerOnStateChange(t *testing.T) {
+	var state atomic.Bool
+	state.Store(false) // initial DOWN should trigger callback
+
+	p := &stubProbe{
+		id:   "cb-probe",
+		kind: "tcp",
+		fn: func(ctx context.Context) ProbeResult {
+			ok := state.Load()
+			sum := "up"
+			if !ok {
+				sum = "down"
+			}
+			return ProbeResult{ID: "cb-probe", Kind: "tcp", OK: ok, Summary: sum}
+		},
+	}
+
+	type transition struct {
+		existed bool
+		prevOK  bool
+		currOK  bool
+	}
+	var events []transition
+	sched := NewScheduler([]ScheduledProbe{
+		{Probe: p, Interval: time.Minute, Timeout: time.Second},
+	}, nil)
+	sched.SetOnStateChange(func(prev ProbeResult, existed bool, curr ProbeResult) {
+		events = append(events, transition{existed: existed, prevOK: prev.OK, currOK: curr.OK})
+	})
+
+	sched.RunNow(context.Background()) // !existed, DOWN -> notify
+	sched.RunNow(context.Background()) // steady DOWN -> no trigger
+	state.Store(true)
+	sched.RunNow(context.Background()) // DOWN -> OK -> notify
+	sched.RunNow(context.Background()) // steady OK -> no trigger
+	state.Store(false)
+	sched.RunNow(context.Background()) // OK -> DOWN -> notify
+
+	if len(events) != 3 {
+		t.Fatalf("expected 3 transitions, got %d: %+v", len(events), events)
+	}
+	if events[0].existed || events[0].currOK {
+		t.Fatalf("unexpected event[0]: %+v", events[0])
+	}
+	if !events[1].existed || events[1].prevOK || !events[1].currOK {
+		t.Fatalf("unexpected event[1]: %+v", events[1])
+	}
+	if !events[2].existed || !events[2].prevOK || events[2].currOK {
+		t.Fatalf("unexpected event[2]: %+v", events[2])
+	}
+}
+
+func TestProxmoxProbeGuestMetricsAndThresholds(t *testing.T) {
+	resources := `{
+  "data": [
+    {"type": "node", "node": "pve", "status": "online", "cpu": 0.15, "maxcpu": 8, "mem": 4000, "maxmem": 10000, "disk": 100, "maxdisk": 1000, "uptime": 3600},
+    {"type": "storage", "node": "pve", "storage": "local", "status": "available", "disk": 200, "maxdisk": 1000, "shared": 0},
+    {"type": "qemu", "node": "pve", "vmid": 100, "name": "vm-docker", "status": "running", "cpu": 0.10, "maxcpu": 4, "mem": 500000000, "maxmem": 1000000000, "uptime": 7200, "template": 0},
+    {"type": "qemu", "node": "pve", "vmid": 101, "name": "vm-win", "status": "running", "cpu": 0.95, "maxcpu": 4, "mem": 950000000, "maxmem": 1000000000, "uptime": 5000, "template": 0},
+    {"type": "qemu", "node": "pve", "vmid": 102, "name": "vm-noagent", "status": "running", "cpu": 0.20, "maxcpu": 2, "mem": 400000000, "maxmem": 1000000000, "template": 0},
+    {"type": "lxc", "node": "pve", "vmid": 103, "name": "lxc-proxy", "status": "running", "cpu": 0.05, "maxcpu": 2, "mem": 300000000, "maxmem": 1000000000, "disk": 9400000000, "maxdisk": 10000000000, "template": 0}
+  ]
+}`
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api2/json/cluster/resources":
+			_, _ = w.Write([]byte(resources))
+		case "/api2/json/nodes/pve/qemu/100/agent/get-fsinfo":
+			_, _ = w.Write([]byte(`{"data":{"result":[
+				{"mountpoint":"/","type":"ext4","name":"sda1","used-bytes":92000000000,"total-bytes":100000000000},
+				{"mountpoint":"/var/lib/cache","type":"ext4","name":"sdb1","used-bytes":3000000000,"total-bytes":10000000000},
+				{"mountpoint":"/snap/core/1","type":"squashfs","name":"loop0","used-bytes":100,"total-bytes":100}
+			]}}`))
+		case "/api2/json/nodes/pve/qemu/101/agent/get-fsinfo":
+			_, _ = w.Write([]byte(`{"data":{"result":[
+				{"mountpoint":"C:\\","type":"NTFS","name":"volC","used-bytes":60000000000,"total-bytes":100000000000},
+				{"mountpoint":"D:\\","type":"CDFS","name":"volD","used-bytes":700000000,"total-bytes":700000000},
+				{"mountpoint":"System Reserved","type":"FAT32","name":"volRes","used-bytes":0,"total-bytes":0}
+			]}}`))
+		case "/api2/json/nodes/pve/qemu/102/agent/get-fsinfo":
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"data":null}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	// Test threshold violations across QEMU VMs (agent fsinfo + CPU/RAM) and LXC rootfs.
+	probe := NewProxmoxProbe(config.ProbeConfig{
+		ID:                 "pve-vms",
+		URL:                srv.URL,
+		TokenID:            "root@pam!test",
+		TokenSecret:        "tok",
+		InsecureSkipVerify: true,
+		MaxCPUPercent:      90,
+		MaxRAMPercent:      90,
+		MaxDiskPercent:     90,
+	})
+	res := probe.Check(context.Background())
+	if res.OK {
+		t.Fatalf("expected failure when VM/LXC exceed CPU/RAM/Disk thresholds, got OK: %+v", res)
+	}
+	for _, want := range []string{
+		"VM vm-docker Disque / 92.0% > 90%",
+		"VM vm-win CPU 95.0% > 90%",
+		"VM vm-win RAM 95.0% > 90%",
+		"LXC lxc-proxy Disque / 94.0% > 90%",
+	} {
+		if !strings.Contains(res.Summary, want) {
+			t.Errorf("expected summary %q to contain %q", res.Summary, want)
+		}
+	}
+	if strings.Contains(res.Summary, "CDFS") || strings.Contains(res.Summary, "D:\\") || strings.Contains(res.Summary, "/snap/") {
+		t.Errorf("ignored pseudo/CDFS/snap mount leaked into alerts: %q", res.Summary)
+	}
+
+	if res.Metrics == nil || res.Metrics.DiskMaxPct == nil || *res.Metrics.DiskMaxPct < 93.9 {
+		t.Fatalf("expected DiskMaxPct >= 94 from LXC/VM disks, got %+v", res.Metrics)
+	}
+	if len(res.Metrics.Guests) != 4 {
+		t.Fatalf("expected 4 guests metrics, got %d", len(res.Metrics.Guests))
+	}
+
+	vm100 := res.Metrics.Guests[0]
+	if vm100.DiskMount != "/" || vm100.DiskPercent == nil || *vm100.DiskPercent < 91.9 || len(vm100.Disks) != 2 {
+		t.Fatalf("unexpected vm-docker disk metrics: %+v", vm100)
+	}
+	vm101 := res.Metrics.Guests[1]
+	if len(vm101.Disks) != 1 || vm101.DiskMount != "C:\\" {
+		t.Fatalf("expected C:\\ only (CDFS and System Reserved ignored) for vm-win, got %+v", vm101)
+	}
+	vm102 := res.Metrics.Guests[2]
+	if len(vm102.Disks) != 0 || vm102.CPUPercent == nil || vm102.RAMPercent == nil {
+		t.Fatalf("expected vm-noagent graceful CPU/RAM without disks, got %+v", vm102)
+	}
+
+	// Test healthy when thresholds are raised above observed values (ensures agent 500 does not mark failed).
+	probeOK := NewProxmoxProbe(config.ProbeConfig{
+		ID:                 "pve-vms-ok",
+		URL:                srv.URL,
+		TokenID:            "root@pam!test",
+		TokenSecret:        "tok",
+		InsecureSkipVerify: true,
+		MaxCPUPercent:      99,
+		MaxRAMPercent:      99,
+		MaxDiskPercent:     99,
+	})
+	resOK := probeOK.Check(context.Background())
+	if !resOK.OK {
+		t.Fatalf("expected Proxmox OK when thresholds higher than guest usage (and agent HTTP 500 ignored), got %+v", resOK)
+	}
+}

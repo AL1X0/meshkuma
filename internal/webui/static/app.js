@@ -916,10 +916,11 @@
     const pct = uptimePct(hist);
 
     const rules = [];
+    const scope = dev.kind === "proxmox" ? " (serveur ou VM)" : "";
     rules.push(["wifi_off", "il ne répond plus lors d'une vérification"]);
-    if (cfg.max_cpu_percent) rules.push(["speed", "le processeur dépasse " + cfg.max_cpu_percent + " %"]);
-    if (cfg.max_ram_percent) rules.push(["memory", "la mémoire dépasse " + cfg.max_ram_percent + " %"]);
-    if (cfg.max_disk_percent) rules.push(["hard_drive", "un disque dépasse " + cfg.max_disk_percent + " %"]);
+    if (cfg.max_cpu_percent) rules.push(["speed", "le processeur" + scope + " dépasse " + cfg.max_cpu_percent + " %"]);
+    if (cfg.max_ram_percent) rules.push(["memory", "la mémoire" + scope + " dépasse " + cfg.max_ram_percent + " %"]);
+    if (cfg.max_disk_percent) rules.push(["hard_drive", "un disque" + (dev.kind === "proxmox" ? " (stockage ou VM)" : "") + " dépasse " + cfg.max_disk_percent + " %"]);
     if (cfg.max_temp_c) rules.push(["device_thermostat", "la température dépasse " + cfg.max_temp_c + " °C"]);
     if (cfg.tls_min_days != null && dev.kind === "http") rules.push(["lock", "le certificat expire dans moins de " + cfg.tls_min_days + " jours"]);
     if (cfg.contains) rules.push(["text_fields", "la page ne contient plus « " + cfg.contains + " »"]);
@@ -979,21 +980,58 @@
     };
 
     if (m.nodes?.length) {
-      sections.push(section("Serveurs du cluster", m.nodes.map((n) => (
-        '<div class="res-row"><span class="sdot ' + (n.online ? "ok" : "down") + '"></span><div class="grow"><b>' + esc(n.name) + "</b><small>Processeur " + fmtPct(n.cpu_pct) + " · mémoire " + fmtPct(n.ram_pct) + " · allumé depuis " + fmtDuration(n.uptime_sec) + "</small></div>" +
-        '<span class="' + resStateClass(n.online) + '">' + (n.online ? "En ligne" : "Hors ligne") + "</span></div>"
-      ))));
+      sections.push(section("Serveurs du cluster", m.nodes.map((n) => {
+        const up = String(n.status || "").toLowerCase() === "online";
+        const info = [
+          typeof n.cpu_percent === "number" ? "CPU " + fmtPct(n.cpu_percent) : "",
+          typeof n.ram_percent === "number" ? "RAM " + fmtPct(n.ram_percent) : "",
+          typeof n.disk_percent === "number" ? "Disque " + fmtPct(n.disk_percent) : "",
+          n.uptime_sec ? "allumé depuis " + fmtDuration(n.uptime_sec) : ""
+        ].filter(Boolean).join(" · ");
+        return '<div class="res-row"><span class="sdot ' + (up ? "ok" : "down") + '"></span><div class="grow"><b>' + esc(n.name) + "</b><small>" + esc(info) + '</small></div>' +
+          '<span class="' + resStateClass(up) + '">' + (up ? "En ligne" : esc(n.status || "Hors ligne")) + "</span></div>";
+      })));
     }
     if (m.guests?.length) {
       sections.push(section("Machines virtuelles et conteneurs LXC", m.guests.map((g) => {
         const up = String(g.status || "").toLowerCase() === "running";
-        const meta = [g.id ? "#" + g.id : "", g.type || "", typeof g.cpu_pct === "number" ? "processeur " + fmtPct(g.cpu_pct) : "", typeof g.ram_pct === "number" ? "mémoire " + fmtPct(g.ram_pct) : ""].filter(Boolean).join(" · ");
-        return '<div class="res-row"><span class="sdot ' + (up ? "ok" : "warn") + '"></span><div class="grow"><b>' + esc(g.name || g.id) + "</b><small>" + esc(meta) + '</small></div><span class="' + resStateClass(up, true) + '">' + (up ? "En marche" : esc(g.status || "Arrêtée")) + "</span></div>";
+        const cpuOver = up && cfg.max_cpu_percent && typeof g.cpu_percent === "number" && g.cpu_percent > cfg.max_cpu_percent;
+        const ramOver = up && cfg.max_ram_percent && typeof g.ram_percent === "number" && g.ram_percent > cfg.max_ram_percent;
+        const diskOver = up && cfg.max_disk_percent && typeof g.disk_percent === "number" && g.disk_percent > cfg.max_disk_percent;
+        const hasIssue = cpuOver || ramOver || diskOver || (g.disks || []).some((d) => String(d.status || "") === "Saturé");
+        const dotCls = hasIssue ? "down" : (up ? "ok" : "warn");
+
+        const ramTxt = typeof g.ram_percent === "number"
+          ? "RAM " + fmtPct(g.ram_percent) + (g.ram_total_mb ? " (" + fmtMB(g.ram_used_mb) + " / " + fmtMB(g.ram_total_mb) + ")" : "")
+          : "";
+        const diskTxt = typeof g.disk_percent === "number"
+          ? "Disque " + (g.disk_mount ? g.disk_mount + " " : "") + fmtPct(g.disk_percent) + (g.disk_total_gb ? " (" + g.disk_used_gb.toFixed(1) + " / " + g.disk_total_gb.toFixed(1) + " Go)" : "")
+          : "";
+        const meta = [
+          g.id ? "#" + g.id : "",
+          g.type || "",
+          typeof g.cpu_percent === "number" ? "CPU " + fmtPct(g.cpu_percent) : "",
+          ramTxt,
+          diskTxt
+        ].filter(Boolean).join(" · ");
+
+        const extraDisks = (g.disks || []).slice(1).map((d) => (
+          '<small class="mono">' + esc(d.mount || d.name) + " · " + fmtPct(d.used_percent) + (d.total_gb ? " (" + d.used_gb.toFixed(1) + " / " + d.total_gb.toFixed(1) + " Go)" : "") + "</small>"
+        )).join("");
+
+        return (
+          '<div class="res-row">' +
+            '<span class="sdot ' + dotCls + '"></span>' +
+            '<div class="grow"><b>' + esc(g.name || g.id) + "</b><small>" + esc(meta) + "</small>" + extraDisks + "</div>" +
+            (typeof g.disk_percent === "number" ? meter(g.disk_percent) + '<span class="mono" style="min-width:44px;text-align:right;">' + fmtPct(g.disk_percent) + "</span>" : "") +
+            '<span class="' + resStateClass(up && !hasIssue, !hasIssue && !up) + '">' + (hasIssue ? "Seuil dépassé" : up ? "En marche" : esc(g.status || "Arrêtée")) + "</span>" +
+          "</div>"
+        );
       })));
     }
     if (m.disks?.length) {
       sections.push(section("Disques et stockage", m.disks.map((d) => (
-        '<div class="res-row"><div class="grow"><b class="mono">' + esc(d.name) + "</b><small>" + (d.total_gb ? d.used_gb.toFixed(0) + " Go utilisés sur " + d.total_gb.toFixed(0) + " Go" : "") + "</small></div>" + meter(d.used_pct) + '<span class="mono">' + fmtPct(d.used_pct) + "</span></div>"
+        '<div class="res-row"><div class="grow"><b class="mono">' + esc(d.name) + "</b><small>" + (d.total_gb ? d.used_gb.toFixed(1) + " Go utilisés sur " + d.total_gb.toFixed(1) + " Go" : "") + "</small></div>" + meter(d.used_percent) + '<span class="mono">' + fmtPct(d.used_percent) + "</span></div>"
       ))));
     }
     if (m.containers?.length) {
@@ -1006,12 +1044,12 @@
     }
     if (m.services?.length) {
       sections.push(section("Services", m.services.map((s) => (
-        '<div class="res-row"><span class="sdot ' + (s.active ? "ok" : "down") + '"></span><div class="grow"><b class="mono">' + esc(s.name) + '</b></div><span class="' + resStateClass(s.active) + '">' + (s.active ? "Actif" : esc(s.state || "Arrêté")) + "</span></div>"
+        '<div class="res-row"><span class="sdot ' + (s.ok ? "ok" : "down") + '"></span><div class="grow"><b class="mono">' + esc(s.name) + '</b></div><span class="' + resStateClass(s.ok) + '">' + (s.ok ? "Actif" : esc(s.state || "Arrêté")) + "</span></div>"
       ))));
     }
     if (m.sensors?.length) {
       sections.push(section("Capteurs et matériel", m.sensors.map((s) => (
-        '<div class="res-row"><span class="sdot ' + (s.ok ? "ok" : "down") + '"></span><div class="grow"><b>' + esc(s.name) + "</b>" + (typeof s.temp_c === "number" ? "<small>" + Math.round(s.temp_c) + " °C</small>" : "") + '</div><span class="' + resStateClass(s.ok) + '">' + esc(s.status || (s.ok ? "OK" : "Alerte")) + "</span></div>"
+        '<div class="res-row"><span class="sdot ' + (s.ok ? "ok" : "down") + '"></span><div class="grow"><b>' + esc(s.name) + "</b>" + (s.group ? "<small>" + esc(s.group) + "</small>" : "") + '</div><span class="' + resStateClass(s.ok) + '">' + esc(s.value || (s.ok ? "OK" : "Alerte")) + "</span></div>"
       ))));
     }
 

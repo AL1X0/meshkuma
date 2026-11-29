@@ -53,14 +53,22 @@ type NodeMetric struct {
 
 // GuestMetric describes one VM or LXC container (Proxmox or Hyper-V).
 type GuestMetric struct {
-	ID         string   `json:"id,omitempty"`
-	Name       string   `json:"name"`
-	Type       string   `json:"type"` // "qemu", "lxc", "hyper-v"
-	Node       string   `json:"node,omitempty"`
-	Status     string   `json:"status"`
-	Health     string   `json:"health,omitempty"`
-	CPUPercent *float64 `json:"cpu_percent,omitempty"`
-	RAMPercent *float64 `json:"ram_percent,omitempty"`
+	ID          string       `json:"id,omitempty"`
+	Name        string       `json:"name"`
+	Type        string       `json:"type"` // "qemu", "lxc", "hyper-v"
+	Node        string       `json:"node,omitempty"`
+	Status      string       `json:"status"`
+	Health      string       `json:"health,omitempty"`
+	CPUPercent  *float64     `json:"cpu_percent,omitempty"`
+	RAMPercent  *float64     `json:"ram_percent,omitempty"`
+	RAMUsedMB   float64      `json:"ram_used_mb,omitempty"`
+	RAMTotalMB  float64      `json:"ram_total_mb,omitempty"`
+	DiskPercent *float64     `json:"disk_percent,omitempty"`
+	DiskMount   string       `json:"disk_mount,omitempty"`
+	DiskUsedGB  float64      `json:"disk_used_gb,omitempty"`
+	DiskTotalGB float64      `json:"disk_total_gb,omitempty"`
+	UptimeSec   int64        `json:"uptime_sec,omitempty"`
+	Disks       []DiskMetric `json:"disks,omitempty"`
 }
 
 // ServiceMetric describes one system service monitored on Windows or Linux.

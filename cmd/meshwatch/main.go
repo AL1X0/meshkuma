@@ -223,6 +223,7 @@ type runningInstance struct {
 	startedAt         time.Time
 	lastHeartbeatUnix atomic.Int64
 	cancel            context.CancelFunc
+	wg                sync.WaitGroup
 	done              chan struct{}
 }
 
@@ -338,6 +339,7 @@ func (m *agentManager) ApplyConfig(_ context.Context, rawYAML []byte, cfg *confi
 	})
 
 	scheduler := probes.NewScheduler(scheduledProbes, logger)
+	localAlerts := newLocalAlertDispatcher(cfg.Node.Name, cfg.Node.PublicKeyHex, notifiers, logger, defaultLocalAlertCooldown)
 
 	runCtx, cancel := context.WithCancel(m.parentCtx)
 	inst := &runningInstance{
@@ -350,6 +352,26 @@ func (m *agentManager) ApplyConfig(_ context.Context, rawYAML []byte, cfg *confi
 		cancel:    cancel,
 		done:      make(chan struct{}),
 	}
+
+	scheduler.SetOnStateChange(func(prev probes.ProbeResult, existed bool, curr probes.ProbeResult) {
+		if runCtx.Err() != nil {
+			return
+		}
+		if pool.ConnectedRelays() > 0 {
+			inst.wg.Add(1)
+			go func() {
+				defer inst.wg.Done()
+				inst.publishHeartbeatNow(runCtx, logger)
+			}()
+		}
+		if notifiers.Count() > 0 {
+			inst.wg.Add(1)
+			go func() {
+				defer inst.wg.Done()
+				localAlerts.HandleStateChange(runCtx, prev, existed, curr)
+			}()
+		}
+	})
 
 	// Swap out previous instance cleanly before starting the new runtime.
 	m.mu.Lock()
@@ -389,6 +411,7 @@ func (m *agentManager) ApplyConfig(_ context.Context, rawYAML []byte, cfg *confi
 func runInstanceLoop(ctx context.Context, inst *runningInstance, logger *slog.Logger) {
 	defer close(inst.done)
 	defer inst.pool.Stop()
+	defer inst.wg.Wait()
 	defer inst.scheduler.Stop()
 	defer inst.engine.Stop()
 

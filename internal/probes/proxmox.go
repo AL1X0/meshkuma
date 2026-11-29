@@ -6,16 +6,23 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"meshwatch/internal/config"
 )
 
-const maxProxmoxBodyBytes = 8 << 20 // 8 MiB cap for Proxmox API responses
+const (
+	maxProxmoxBodyBytes = 8 << 20 // 8 MiB cap for Proxmox API responses
+	guestFSFetchTimeout = 4 * time.Second
+	maxGuestFSWorkers   = 4
+)
 
 // ProxmoxProbe monitors a Proxmox VE node or cluster via the official REST API (/api2/json).
 type ProxmoxProbe struct {
@@ -125,7 +132,8 @@ func (p *ProxmoxProbe) Check(ctx context.Context) ProbeResult {
 		}
 	}
 
-	ok, summary, metrics := evaluateProxmoxResourcesDetailed(resources, p.node, p.maxCPUPercent, p.maxRAMPercent, p.maxDiskPercent, p.disks, p.vms)
+	guestFS := p.fetchAllGuestFSInfo(ctx, resources)
+	ok, summary, metrics := evaluateProxmoxResourcesDetailed(resources, p.node, p.maxCPUPercent, p.maxRAMPercent, p.maxDiskPercent, p.disks, p.vms, guestFS)
 	return ProbeResult{
 		ID:      p.id,
 		Kind:    p.Kind(),
@@ -134,6 +142,132 @@ func (p *ProxmoxProbe) Check(ctx context.Context) ProbeResult {
 		Latency: time.Since(start).Milliseconds(),
 		Metrics: metrics,
 	}
+}
+
+type pveAgentFS struct {
+	Name       string `json:"name"`
+	Mountpoint string `json:"mountpoint"`
+	Type       string `json:"type"`
+	TotalBytes int64  `json:"total-bytes"`
+	UsedBytes  int64  `json:"used-bytes"`
+}
+
+func (p *ProxmoxProbe) fetchAllGuestFSInfo(ctx context.Context, resources []pveResource) map[int][]pveAgentFS {
+	type target struct {
+		node string
+		vmid int
+	}
+	var targets []target
+	for _, r := range resources {
+		if p.node != "" && !strings.EqualFold(strings.TrimSpace(r.Node), p.node) {
+			continue
+		}
+		if r.Template == 1 || r.VMID <= 0 || strings.TrimSpace(r.Node) == "" {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(r.Type), "qemu") &&
+			strings.EqualFold(strings.TrimSpace(r.Status), "running") {
+			targets = append(targets, target{node: strings.TrimSpace(r.Node), vmid: r.VMID})
+		}
+	}
+	if len(targets) == 0 {
+		return nil
+	}
+
+	out := make(map[int][]pveAgentFS, len(targets))
+	var mu sync.Mutex
+	sem := make(chan struct{}, maxGuestFSWorkers)
+	var wg sync.WaitGroup
+
+	for _, tg := range targets {
+		wg.Add(1)
+		go func(node string, vmid int) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				return
+			}
+			if list := p.fetchGuestFSInfo(ctx, node, vmid); len(list) > 0 {
+				mu.Lock()
+				out[vmid] = list
+				mu.Unlock()
+			}
+		}(tg.node, tg.vmid)
+	}
+	wg.Wait()
+	return out
+}
+
+func (p *ProxmoxProbe) fetchGuestFSInfo(ctx context.Context, node string, vmid int) []pveAgentFS {
+	reqCtx, cancel := context.WithTimeout(ctx, guestFSFetchTimeout)
+	defer cancel()
+
+	endpoint := fmt.Sprintf("%s/api2/json/nodes/%s/qemu/%d/agent/get-fsinfo", p.baseURL, url.PathEscape(node), vmid)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil
+	}
+	req.Header.Set("Authorization", p.authHeader)
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", "MeshWatch/1.0")
+
+	resp, err := p.client.Do(req)
+	if err != nil {
+		return nil
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 2048))
+		return nil
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxProxmoxBodyBytes))
+	if err != nil {
+		return nil
+	}
+	var env struct {
+		Data struct {
+			Result []pveAgentFS `json:"result"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &env); err != nil {
+		return nil
+	}
+	return env.Data.Result
+}
+
+func shouldIgnoreGuestFS(fs pveAgentFS) bool {
+	if fs.TotalBytes <= 0 || fs.UsedBytes < 0 {
+		return true
+	}
+	fsType := strings.ToLower(strings.TrimSpace(fs.Type))
+	switch fsType {
+	case "cdfs", "iso9660", "udf", "squashfs", "tmpfs", "devtmpfs", "devfs",
+		"proc", "sysfs", "efivarfs", "ramfs", "autofs", "overlay", "fuse.lxcfs",
+		"tracefs", "debugfs", "cgroup", "cgroup2", "nsfs", "mqueue", "hugetlbfs", "pstore":
+		return true
+	}
+
+	mp := strings.TrimSpace(fs.Mountpoint)
+	mpLow := strings.ToLower(mp)
+	if mpLow == "" {
+		return true
+	}
+	switch mpLow {
+	case "system reserved", "recovery", "/boot/efi", "/boot/grub":
+		return true
+	}
+	for _, prefix := range []string{"/snap/", "/proc/", "/sys/", "/dev/", "/run/"} {
+		if strings.HasPrefix(mpLow, prefix) {
+			return true
+		}
+	}
+	if fs.TotalBytes < 512*1024*1024 && (fsType == "vfat" || fsType == "fat32" || strings.HasPrefix(mpLow, "/boot")) {
+		return true
+	}
+	return false
 }
 
 func (p *ProxmoxProbe) fetchResources(ctx context.Context, path string) ([]pveResource, int, error) {
@@ -176,7 +310,7 @@ func evaluateProxmoxResources(
 	diskFilter []string,
 	requiredVMs []string,
 ) (bool, string) {
-	ok, summary, _ := evaluateProxmoxResourcesDetailed(resources, nodeFilter, maxCPUPct, maxRAMPct, maxDiskPct, diskFilter, requiredVMs)
+	ok, summary, _ := evaluateProxmoxResourcesDetailed(resources, nodeFilter, maxCPUPct, maxRAMPct, maxDiskPct, diskFilter, requiredVMs, nil)
 	return ok, summary
 }
 
@@ -186,6 +320,7 @@ func evaluateProxmoxResourcesDetailed(
 	maxCPUPct, maxRAMPct, maxDiskPct float64,
 	diskFilter []string,
 	requiredVMs []string,
+	guestFS map[int][]pveAgentFS,
 ) (bool, string, *ProbeMetrics) {
 	var (
 		nodes    []pveResource
@@ -404,6 +539,8 @@ func evaluateProxmoxResourcesDetailed(
 	byName := make(map[string]pveResource, len(guests))
 	totalGuests := 0
 	runningGuests := 0
+	maxGuestDisk := -1.0
+
 	for _, g := range guests {
 		if g.VMID > 0 {
 			byVMID[strconv.Itoa(g.VMID)] = g
@@ -415,23 +552,132 @@ func evaluateProxmoxResourcesDetailed(
 			continue
 		}
 		totalGuests++
-		if strings.EqualFold(strings.TrimSpace(g.Status), "running") {
+		gType := strings.ToLower(strings.TrimSpace(g.Type))
+		isRunning := strings.EqualFold(strings.TrimSpace(g.Status), "running")
+		if isRunning {
 			runningGuests++
 		}
+		label := fallbackStr(strings.TrimSpace(g.Name), strconv.Itoa(g.VMID))
+		kindPrefix := "VM"
+		if gType == "lxc" {
+			kindPrefix = "LXC"
+		}
+
 		gm := GuestMetric{
-			ID:     strconv.Itoa(g.VMID),
-			Name:   fallbackStr(strings.TrimSpace(g.Name), strconv.Itoa(g.VMID)),
-			Type:   strings.ToLower(strings.TrimSpace(g.Type)),
-			Node:   g.Node,
-			Status: fallbackStr(strings.TrimSpace(g.Status), "unknown"),
+			ID:        strconv.Itoa(g.VMID),
+			Name:      label,
+			Type:      gType,
+			Node:      g.Node,
+			Status:    fallbackStr(strings.TrimSpace(g.Status), "unknown"),
+			UptimeSec: g.Uptime,
 		}
 		if g.MaxCPU > 0 {
-			gm.CPUPercent = floatPtr(g.CPU * 100.0)
+			cpuPct := math.Max(0, g.CPU*100.0)
+			gm.CPUPercent = floatPtr(cpuPct)
+			if isRunning && maxCPUPct > 0 && cpuPct > maxCPUPct {
+				issues = append(issues, fmt.Sprintf("%s %s CPU %.1f%% > %.0f%%", kindPrefix, label, cpuPct, maxCPUPct))
+			}
 		}
 		if g.MaxMem > 0 {
-			gm.RAMPercent = floatPtr((g.Mem / g.MaxMem) * 100.0)
+			ramPct := math.Max(0, (g.Mem/g.MaxMem)*100.0)
+			gm.RAMPercent = floatPtr(ramPct)
+			gm.RAMUsedMB = g.Mem / (1024 * 1024)
+			gm.RAMTotalMB = g.MaxMem / (1024 * 1024)
+			if isRunning && maxRAMPct > 0 && ramPct > maxRAMPct {
+				issues = append(issues, fmt.Sprintf("%s %s RAM %.1f%% > %.0f%%", kindPrefix, label, ramPct, maxRAMPct))
+			}
 		}
+
+		if isRunning {
+			var gDisks []DiskMetric
+			seenMount := make(map[string]bool)
+
+			if gType == "qemu" {
+				for _, fs := range guestFS[g.VMID] {
+					if shouldIgnoreGuestFS(fs) {
+						continue
+					}
+					mp := strings.TrimSpace(fs.Mountpoint)
+					mpKey := strings.ToLower(mp)
+					if seenMount[mpKey] {
+						continue
+					}
+					seenMount[mpKey] = true
+
+					usedPct := (float64(fs.UsedBytes) / float64(fs.TotalBytes)) * 100.0
+					if usedPct < 0 {
+						usedPct = 0
+					} else if usedPct > 100 {
+						usedPct = 100
+					}
+					status := "OK"
+					if maxDiskPct > 0 && usedPct > maxDiskPct {
+						status = "Saturé"
+						issues = append(issues, fmt.Sprintf("%s %s Disque %s %.1f%% > %.0f%%", kindPrefix, label, mp, usedPct, maxDiskPct))
+					}
+					gDisks = append(gDisks, DiskMetric{
+						Name:        mp,
+						Mount:       mp,
+						FSType:      strings.TrimSpace(fs.Type),
+						UsedPercent: usedPct,
+						UsedGB:      float64(fs.UsedBytes) / (1024 * 1024 * 1024),
+						TotalGB:     float64(fs.TotalBytes) / (1024 * 1024 * 1024),
+						Status:      status,
+					})
+				}
+			} else if gType == "lxc" && g.MaxDisk > 0 {
+				usedPct := (g.Disk / g.MaxDisk) * 100.0
+				if usedPct < 0 {
+					usedPct = 0
+				} else if usedPct > 100 {
+					usedPct = 100
+				}
+				status := "OK"
+				if maxDiskPct > 0 && usedPct > maxDiskPct {
+					status = "Saturé"
+					issues = append(issues, fmt.Sprintf("%s %s Disque / %.1f%% > %.0f%%", kindPrefix, label, usedPct, maxDiskPct))
+				}
+				gDisks = append(gDisks, DiskMetric{
+					Name:        "/",
+					Mount:       "/",
+					UsedPercent: usedPct,
+					UsedGB:      g.Disk / (1024 * 1024 * 1024),
+					TotalGB:     g.MaxDisk / (1024 * 1024 * 1024),
+					Status:      status,
+				})
+			}
+
+			if len(gDisks) > 0 {
+				sort.Slice(gDisks, func(i, j int) bool {
+					if gDisks[i].UsedPercent != gDisks[j].UsedPercent {
+						return gDisks[i].UsedPercent > gDisks[j].UsedPercent
+					}
+					return strings.ToLower(gDisks[i].Mount) < strings.ToLower(gDisks[j].Mount)
+				})
+				top := gDisks[0]
+				gm.Disks = gDisks
+				gm.DiskPercent = floatPtr(top.UsedPercent)
+				gm.DiskMount = top.Mount
+				gm.DiskUsedGB = top.UsedGB
+				gm.DiskTotalGB = top.TotalGB
+				if top.UsedPercent > maxGuestDisk {
+					maxGuestDisk = top.UsedPercent
+				}
+			}
+		}
+
 		m.Guests = append(m.Guests, gm)
+	}
+
+	overallMaxDisk := maxStorPct
+	if maxRootDisk > overallMaxDisk {
+		overallMaxDisk = maxRootDisk
+	}
+	if maxGuestDisk > overallMaxDisk {
+		overallMaxDisk = maxGuestDisk
+	}
+	if overallMaxDisk >= 0 {
+		m.DiskMaxPct = floatPtr(overallMaxDisk)
 	}
 
 	for _, rawWant := range requiredVMs {
