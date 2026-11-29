@@ -525,6 +525,43 @@
     });
   }
 
+  function isSummaryAlert(summary) {
+    const s = String(summary || "");
+    if (!s) return false;
+    if (/inaccessible|timeout|deadline|refused|no route|unreachable|offline|hors ligne|authentification|jeton refus|connection reset|i\/o timeout/i.test(s)) {
+      return false;
+    }
+    return />\s*\d|seuil|disque|disk|ram|cpu|temp|raid|vm |lxc |vm\/lxc|service |conteneur|tls|expir|certificat|stopped|arrêté|degraded|saturé|missing|expected|code http/i.test(s);
+  }
+
+  function isReachableAlert(dev, metrics) {
+    if (!dev || dev.ok !== false) return false;
+    const m = metrics || ((state.status && state.status.probe_metrics) ? state.status.probe_metrics[dev.id] : null);
+    if (m && typeof m === "object") {
+      const hasLiveTelemetry = Boolean(
+        (m.nodes && m.nodes.length) ||
+        (m.guests && m.guests.length) ||
+        (m.disks && m.disks.length) ||
+        (m.containers && m.containers.length) ||
+        (m.services && m.services.length) ||
+        (m.sensors && m.sensors.length) ||
+        typeof m.cpu_percent === "number" ||
+        typeof m.ram_percent === "number" ||
+        typeof m.temp_c === "number" ||
+        typeof m.http_status === "number" ||
+        typeof m.tls_days === "number"
+      );
+      if (hasLiveTelemetry) return true;
+    }
+    return isSummaryAlert(dev.summary);
+  }
+
+  function deviceTone(dev, metrics) {
+    if (!dev || dev.ok === null || dev.ok === undefined) return "off";
+    if (dev.ok === true) return "ok";
+    return isReachableAlert(dev, metrics) ? "warn" : "down";
+  }
+
   function peerState(p) {
     if (p.timed_out) return { tone: "down", label: "Ne répond plus" };
     if (p.online && !p.overall_ok) {
@@ -633,8 +670,21 @@
       title = "Ajoutez votre premier appareil.";
       sub = "On cherche d'abord ce qui tourne sur votre réseau : conteneurs Docker, NAS, serveurs.";
     } else if (down.length) {
-      tone = "down"; pill = down.length > 1 ? down.length + " problèmes" : "1 problème";
-      title = down.length === 1 ? down[0].id + " ne répond plus." : down.length + " appareils ne répondent plus.";
+      const unreachable = down.filter((d) => !isReachableAlert(d));
+      const alerts = down.filter((d) => isReachableAlert(d));
+      if (unreachable.length) {
+        tone = "down";
+        pill = down.length > 1 ? down.length + " problèmes" : "1 problème";
+        title = unreachable.length === 1 && !alerts.length
+          ? unreachable[0].id + " ne répond plus."
+          : down.length + " appareils demandent votre attention.";
+      } else {
+        tone = "warn";
+        pill = plural(alerts.length, "alerte", "alertes");
+        title = alerts.length === 1
+          ? alerts[0].id + " signale une alerte."
+          : alerts.length + " appareils signalent une alerte.";
+      }
       sub = (devices.length - down.length) + " sur " + devices.length + " fonctionnent normalement. " + checkTxt;
     } else if (st.muted) {
       tone = "warn"; pill = "Connexion coupée";
@@ -653,9 +703,11 @@
     /* Ce qui demande votre attention */
     const items = [];
     down.forEach((d) => {
+      const alertOnly = isReachableAlert(d);
       items.push({
-        tone: "down", icon: "error",
-        html: "<b>" + esc(d.id) + " ne répond plus.</b><span class=\"muted\" title=\"" + esc(d.summary || "") + "\">" + esc(humanize(d.summary)) + "</span>",
+        tone: alertOnly ? "warn" : "down",
+        icon: alertOnly ? "warning" : "error",
+        html: "<b>" + esc(d.id) + (alertOnly ? " signale une alerte." : " ne répond plus.") + "</b><span class=\"muted\" title=\"" + esc(d.summary || "") + "\">" + esc(humanize(d.summary)) + "</span>",
         actions: '<button class="btn sm" type="button" data-open-device="' + esc(d.id) + '">Voir</button>'
       });
     });
@@ -796,7 +848,8 @@
   }
 
   function deviceRowHTML(d, hist) {
-    const dot = d.ok === true ? "ok" : d.ok === false ? "down" : "";
+    const tone = deviceTone(d);
+    const dot = tone === "off" ? "" : tone;
     const summary = d.ok === null ? "Première vérification en cours…" : (humanize(d.summary) || (d.ok ? "Répond" : "Ne répond pas"));
     const strip = MW().uptimeStripHTML ? MW().uptimeStripHTML(hist, false, 24) : "";
     const pct = uptimePct(hist);
@@ -825,13 +878,17 @@
     if (all.length && !all.some((d) => d.id === state.selectedID)) state.selectedID = all[0].id;
 
     $("device-nav-count").textContent = plural(all.length, "appareil", "appareils");
-    $("device-nav-list").innerHTML = list.map((d) => (
-      '<button class="side' + (d.id === state.selectedID ? " on" : "") + '" type="button" data-select-device="' + esc(d.id) + '"' + (d.id === state.selectedID ? ' aria-current="true"' : "") + ">" +
-        '<span class="sdot ' + (d.ok === true ? "ok" : d.ok === false ? "down" : "") + '" aria-hidden="true"></span>' +
-        '<span class="grow">' + esc(d.id) + "</span>" +
-        '<span class="ms" aria-hidden="true">' + kindIcon(d.kind) + "</span>" +
-      "</button>"
-    )).join("") || '<p class="muted small" style="padding:8px 12px">Aucun résultat.</p>';
+    $("device-nav-list").innerHTML = list.map((d) => {
+      const t = deviceTone(d);
+      const dot = t === "off" ? "" : t;
+      return (
+        '<button class="side' + (d.id === state.selectedID ? " on" : "") + '" type="button" data-select-device="' + esc(d.id) + '"' + (d.id === state.selectedID ? ' aria-current="true"' : "") + ">" +
+          '<span class="sdot ' + dot + '" aria-hidden="true"></span>' +
+          '<span class="grow">' + esc(d.id) + "</span>" +
+          '<span class="ms" aria-hidden="true">' + kindIcon(d.kind) + "</span>" +
+        "</button>"
+      );
+    }).join("") || '<p class="muted small" style="padding:8px 12px">Aucun résultat.</p>';
 
     const dev = all.find((d) => d.id === state.selectedID);
     $("device-empty").hidden = Boolean(dev);
@@ -841,14 +898,18 @@
     const hist = (st.probe_history || {})[dev.id] || [];
     const m = (st.probe_metrics || {})[dev.id] || {};
     const cfg = dev.cfg || {};
-    const tone = dev.ok === true ? "ok" : dev.ok === false ? "down" : "off";
+    const tone = deviceTone(dev, m);
 
     const meta = [kindLabel(dev.kind), probeTarget(cfg), cfg.interval ? "vérifié toutes les " + fmtGoDuration(cfg.interval) : ""].filter(Boolean);
     $("dd-meta").textContent = meta.join(" · ");
     $("dd-name").textContent = dev.id;
     const pill = $("dd-pill");
     pill.className = "pill " + tone;
-    $("dd-pill-text").textContent = dev.ok === true ? "Répond normalement" : dev.ok === false ? "Ne répond plus" : "En attente";
+    $("dd-pill-text").textContent =
+      tone === "ok" ? "Répond normalement"
+      : tone === "warn" ? "En ligne · Alerte"
+      : tone === "down" ? "Ne répond plus"
+      : "En attente";
     $("dd-summary").textContent = stateSentence(dev, hist);
 
     $("dd-edit").disabled = dev.idx < 0;
@@ -1076,8 +1137,14 @@
     return (
       '<section class="card pad-lg stack"><h2>Événements</h2>' +
         (related.length
-          ? '<ol class="timeline">' + related.map((i) => '<li><span class="ms ' + (i.ok ? "ok" : "down") + '" aria-hidden="true">' + (i.ok ? "check_circle" : "error") + "</span><span>" + esc(i.ok ? "Répond à nouveau" : "Ne répond plus") + (!i.ok && i.summary ? " · " + esc(humanize(i.summary)) : "") + "<time>" + esc(fmtClock(i.ts)) + "</time></span></li>").join("") + "</ol>"
-          : '<p class="muted">Aucune coupure enregistrée depuis le démarrage.</p>') +
+          ? '<ol class="timeline">' + related.map((i) => {
+            const alertOnly = !i.ok && isSummaryAlert(i.summary);
+            const cls = i.ok ? "ok" : (alertOnly ? "warn" : "down");
+            const ic = i.ok ? "check_circle" : (alertOnly ? "warning" : "error");
+            const lbl = i.ok ? "Retour à la normale" : (alertOnly ? "Alerte détectée" : "Ne répond plus");
+            return '<li><span class="ms ' + cls + '" aria-hidden="true">' + ic + "</span><span>" + esc(lbl) + (!i.ok && i.summary ? " · " + esc(humanize(i.summary)) : "") + "<time>" + esc(fmtClock(i.ts)) + "</time></span></li>";
+          }).join("") + "</ol>"
+          : '<p class="muted">Aucun incident enregistré depuis le démarrage.</p>') +
       "</section>" +
       '<section class="card list-card res-section"><h3>Dernières vérifications</h3>' +
         (samples.length
@@ -1099,7 +1166,7 @@
       await fetchStatus();
       const list = res.probes || [];
       const ok = list.filter((p) => p.ok).length;
-      toast(ok === list.length ? "Tout répond (" + plural(list.length, "appareil", "appareils") + ")." : (list.length - ok) + " sur " + list.length + " ne répondent pas.", ok === list.length ? "ok" : "warn");
+      toast(ok === list.length ? "Tout répond (" + plural(list.length, "appareil", "appareils") + ")." : (list.length - ok) + " sur " + list.length + " en alerte ou hors ligne.", ok === list.length ? "ok" : "warn");
     } catch (e) {
       toast("Vérification impossible : " + e.message, "err");
     } finally {
@@ -1114,7 +1181,8 @@
     try {
       const res = await apiFetch("/api/probes/test", { method: "POST", body: JSON.stringify({ probe: cfg }) });
       await fetchStatus();
-      toast(id + " : " + (res.ok ? "répond" : "ne répond pas") + (res.summary ? " · " + res.summary : ""), res.ok ? "ok" : "err");
+      const alertOnly = !res.ok && isReachableAlert(res, res.metrics);
+      toast(id + " : " + (res.ok ? "répond" : alertOnly ? "alerte active" : "ne répond pas") + (res.summary ? " · " + res.summary : ""), res.ok ? "ok" : alertOnly ? "warn" : "err");
     } catch (e) {
       toast("Vérification impossible : " + e.message, "err");
     } finally {
@@ -2124,7 +2192,7 @@
       { group: "Actions", icon: "content_copy", label: "Copier mon code d'invitation", run: () => { const c = encodeInvite(state.config); if (c) copyText(c, "Code copié."); } },
       { group: "Actions", icon: state.theme === "dark" ? "light_mode" : "dark_mode", label: state.theme === "dark" ? "Thème clair" : "Thème sombre", run: () => applyTheme(state.theme === "dark" ? "light" : "dark") }
     ];
-    deviceList().forEach((d) => items.push({ group: "Appareils", icon: kindIcon(d.kind), label: d.id, sub: d.ok === false ? "Ne répond plus" : kindLabel(d.kind), run: () => openDevice(d.id) }));
+    deviceList().forEach((d) => items.push({ group: "Appareils", icon: kindIcon(d.kind), label: d.id, sub: d.ok === false ? (isReachableAlert(d) ? "En ligne · Alerte" : "Ne répond plus") : kindLabel(d.kind), run: () => openDevice(d.id) }));
     (state.status?.peers || []).forEach((p) => items.push({ group: "Amis", icon: "person", label: p.name, sub: peerState(p).label, run: () => { switchTab("friends"); openPeer(p.pubkey_hex); } }));
     return items;
   }
